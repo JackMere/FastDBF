@@ -1,0 +1,4 @@
+rows=50000
+host=Linux x86_64
+compiler=g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+date=2026-12-04T05:46:01Z

@@ -64,6 +64,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <stdint.h>
+#include <cmath>
+#include <limits.h>
 #include <thread>
 #include <chrono>
 
@@ -129,6 +131,25 @@ static inline int PDBF_Fopen(FILE** ppFile, const char* szPath, const char* szMo
 	// fopen 失败时 errno 在某些实现里可能仍是 0，给一个明确的兜底值
 	const int nErr = errno;
 	return nErr != 0 ? nErr : ENOENT;
+#endif
+}
+
+// 64 位文件定位 / 获取偏移（避免 2GB+ 大文件 long 溢出）
+static inline int PDBF_Fseek64(FILE* fp, int64_t offset, int origin)
+{
+#ifdef _WIN32
+	return _fseeki64(fp, offset, origin);
+#else
+	return fseeko(fp, (off_t)offset, origin);
+#endif
+}
+
+static inline int64_t PDBF_Ftell64(FILE* fp)
+{
+#ifdef _WIN32
+	return (int64_t)_ftelli64(fp);
+#else
+	return (int64_t)ftello(fp);
 #endif
 }
 
@@ -768,6 +789,499 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// 高性能零分配字段映射表 & 格式化/解析辅助函数
+// ---------------------------------------------------------------------------
+class CDbfFieldMap
+{
+public:
+	struct Slot
+	{
+		uint64_t hash;
+		size_t   index;
+	};
+
+	void Clear()
+	{
+		m_slots.clear();
+		m_mask = 0;
+	}
+
+	void Build(const std::vector<TDbfField>& vecField)
+	{
+		m_slots.clear();
+		m_mask = 0;
+		if (vecField.empty())
+		{
+			return;
+		}
+		size_t nNeed = vecField.size() * 4;
+		size_t nCap = 32;
+		while (nCap < nNeed)
+		{
+			nCap <<= 1;
+		}
+		Slot empty;
+		empty.hash = 0;
+		empty.index = (size_t)-1;
+		m_slots.assign(nCap, empty);
+		m_mask = nCap - 1;
+
+		for (size_t i = 0; i < vecField.size(); ++i)
+		{
+			const char* pName = vecField[i].szName;
+			size_t nLen = FieldNameLen(pName);
+			uint64_t h = HashUpper(pName, nLen);
+			size_t pos = (size_t)h & m_mask;
+			while (m_slots[pos].index != (size_t)-1)
+			{
+				if (m_slots[pos].hash == h &&
+					NameEqualsUpper(vecField[m_slots[pos].index].szName, pName, nLen))
+				{
+					// 保持 std::map::insert 语义：同名保留首个索引
+					break;
+				}
+				pos = (pos + 1) & m_mask;
+			}
+			if (m_slots[pos].index == (size_t)-1)
+			{
+				m_slots[pos].hash = h;
+				m_slots[pos].index = i;
+			}
+		}
+	}
+
+	inline size_t Find(const char* pName, size_t nLen, const std::vector<TDbfField>& vecField) const
+	{
+		if (m_slots.empty() || pName == NULL || nLen == 0 || nLen > sizeof(((TDbfField*)0)->szName))
+		{
+			return (size_t)-1;
+		}
+		uint64_t h = HashUpper(pName, nLen);
+		size_t pos = (size_t)h & m_mask;
+		while (m_slots[pos].index != (size_t)-1)
+		{
+			if (m_slots[pos].hash == h &&
+				NameEqualsUpper(vecField[m_slots[pos].index].szName, pName, nLen))
+			{
+				return m_slots[pos].index;
+			}
+			pos = (pos + 1) & m_mask;
+		}
+		return (size_t)-1;
+	}
+
+	inline size_t Find(const std::string& strName, const std::vector<TDbfField>& vecField) const
+	{
+		return Find(strName.data(), strName.size(), vecField);
+	}
+
+private:
+	static inline size_t FieldNameLen(const char* p)
+	{
+		size_t n = 0;
+		const size_t nMax = sizeof(((TDbfField*)0)->szName);
+		while (n < nMax && p[n] != '\0')
+		{
+			++n;
+		}
+		return n;
+	}
+
+	static inline unsigned char ToUpperAscii(unsigned char c)
+	{
+		return (c >= 'a' && c <= 'z') ? (unsigned char)(c - ('a' - 'A')) : c;
+	}
+
+	static inline uint64_t HashUpper(const char* p, size_t nLen)
+	{
+		uint64_t h = 14695981039346656037ULL;
+		for (size_t i = 0; i < nLen; ++i)
+		{
+			h ^= (uint64_t)ToUpperAscii((unsigned char)p[i]);
+			h *= 1099511628211ULL;
+		}
+		return h;
+	}
+
+	static inline bool NameEqualsUpper(const char* pFieldName, const char* pQuery, size_t nQueryLen)
+	{
+		const size_t nFieldLen = FieldNameLen(pFieldName);
+		if (nFieldLen != nQueryLen)
+		{
+			return false;
+		}
+		for (size_t i = 0; i < nQueryLen; ++i)
+		{
+			if (ToUpperAscii((unsigned char)pFieldName[i]) != ToUpperAscii((unsigned char)pQuery[i]))
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	std::vector<Slot> m_slots;
+	size_t            m_mask;
+};
+
+static inline void PDBF_FillFieldRaw(
+	char* pField, size_t nFieldLen,
+	const char* pData, size_t nDataLen,
+	char cBlank, bool bAutoCharset)
+{
+	if (pField == NULL || nFieldLen == 0)
+	{
+		return;
+	}
+	if (pData == NULL || nDataLen == 0)
+	{
+		memset(pField, cBlank, nFieldLen);
+		return;
+	}
+	bool bAllAscii = true;
+	for (size_t i = 0; i < nDataLen; ++i)
+	{
+		if ((unsigned char)pData[i] >= 0x80)
+		{
+			bAllAscii = false;
+			break;
+		}
+	}
+	if (bAllAscii)
+	{
+		size_t nCopy = nDataLen < nFieldLen ? nDataLen : nFieldLen;
+		if (nCopy > 0)
+		{
+			memcpy(pField, pData, nCopy);
+		}
+		if (nCopy < nFieldLen)
+		{
+			memset(pField + nCopy, cBlank, nFieldLen - nCopy);
+		}
+		return;
+	}
+
+	std::string strVal(pData, nDataLen);
+	std::string strBytes = bAutoCharset ? PDBF_Utf8ToGbk(strVal) : strVal;
+	std::string strSafe = CIDbf::TruncateCharsetSafe(strBytes, nFieldLen);
+	size_t nCopy = strSafe.size() < nFieldLen ? strSafe.size() : nFieldLen;
+	if (nCopy > 0)
+	{
+		memcpy(pField, strSafe.data(), nCopy);
+	}
+	if (nCopy < nFieldLen)
+	{
+		memset(pField + nCopy, cBlank, nFieldLen - nCopy);
+	}
+}
+
+static inline size_t PDBF_FastFormatUIntToBuf(char* pOut, uint64_t uv)
+{
+	static const char kDigits[201] =
+		"0001020304050607080910111213141516171819"
+		"2021222324252627282930313233343536373839"
+		"4041424344454647484950515253545556575859"
+		"6061626364656667686970717273747576777879"
+		"8081828384858687888990919293949596979899";
+	char rev[32];
+	size_t n = 0;
+	while (uv >= 100ULL)
+	{
+		const unsigned q = (unsigned)(uv % 100ULL);
+		uv /= 100ULL;
+		rev[n++] = kDigits[q * 2 + 1];
+		rev[n++] = kDigits[q * 2];
+	}
+	if (uv >= 10ULL)
+	{
+		const unsigned q = (unsigned)uv;
+		rev[n++] = kDigits[q * 2 + 1];
+		rev[n++] = kDigits[q * 2];
+	}
+	else
+	{
+		rev[n++] = (char)('0' + (int)uv);
+	}
+	for (size_t i = 0; i < n; ++i)
+	{
+		pOut[i] = rev[n - 1 - i];
+	}
+	return n;
+}
+
+static inline size_t PDBF_FastFormatIntToBuf(char* pOut, long long val)
+{
+	size_t pos = 0;
+	uint64_t uv = 0;
+	if (val < 0)
+	{
+		pOut[pos++] = '-';
+		uv = 0ULL - (uint64_t)val;
+	}
+	else
+	{
+		uv = (uint64_t)val;
+	}
+	pos += PDBF_FastFormatUIntToBuf(pOut + pos, uv);
+	return pos;
+}
+
+static inline void PDBF_FastIntToField(char* pField, size_t nFieldLen, long long val, char cBlank)
+{
+	if (pField == NULL || nFieldLen == 0)
+	{
+		return;
+	}
+	char buf[32];
+	size_t len = PDBF_FastFormatIntToBuf(buf, val);
+	size_t nCopy = len < nFieldLen ? len : nFieldLen;
+	if (nCopy > 0)
+	{
+		memcpy(pField, buf, nCopy);
+	}
+	if (nCopy < nFieldLen)
+	{
+		memset(pField + nCopy, cBlank, nFieldLen - nCopy);
+	}
+}
+
+static inline void PDBF_FastDoubleToField(
+	char* pField, size_t nFieldLen, int nPrec, double fValue, char cBlank)
+{
+	if (pField == NULL || nFieldLen == 0)
+	{
+		return;
+	}
+	if (nPrec >= 0 && nPrec <= 6 && std::isfinite(fValue))
+	{
+		static const double kPow10[7] = { 1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6 };
+		const double absVal = std::fabs(fValue);
+		const double scaled = absVal * kPow10[nPrec];
+		if (scaled < 4.5e15)
+		{
+			const double fl = std::floor(scaled);
+			const double frac = scaled - fl;
+			if (frac < 0.499999 || frac > 0.500001)
+			{
+				const uint64_t iv = (uint64_t)fl + (frac > 0.500001 ? 1ULL : 0ULL);
+				const bool bNeg = std::signbit(fValue) != 0;
+				if (!(bNeg && iv == 0ULL))
+				{
+					char digits[32];
+					const size_t nDig = PDBF_FastFormatUIntToBuf(digits, iv);
+					char body[64];
+					size_t bn = 0;
+					if (bNeg)
+					{
+						body[bn++] = '-';
+					}
+					if (nPrec == 0)
+					{
+						memcpy(body + bn, digits, nDig);
+						bn += nDig;
+					}
+					else
+					{
+						const int nIntPart = (int)nDig - nPrec;
+						if (nIntPart <= 0)
+						{
+							body[bn++] = '0';
+							body[bn++] = '.';
+							for (int k = 0; k < -nIntPart; ++k)
+							{
+								body[bn++] = '0';
+							}
+							memcpy(body + bn, digits, nDig);
+							bn += nDig;
+						}
+						else
+						{
+							memcpy(body + bn, digits, (size_t)nIntPart);
+							bn += (size_t)nIntPart;
+							body[bn++] = '.';
+							memcpy(body + bn, digits + nIntPart, (size_t)nPrec);
+							bn += (size_t)nPrec;
+						}
+					}
+					if (bn <= nFieldLen)
+					{
+						const size_t pad = nFieldLen - bn;
+						if (pad > 0)
+						{
+							memset(pField, cBlank, pad);
+						}
+						memcpy(pField + pad, body, bn);
+					}
+					else
+					{
+						memcpy(pField, body, nFieldLen);
+					}
+					return;
+				}
+			}
+		}
+	}
+	char szBuf[512] = { 0 };
+	PDBF_Format(szBuf, sizeof(szBuf), "%*.*f", (int)nFieldLen, nPrec, fValue);
+	PDBF_FillFieldRaw(pField, nFieldLen, szBuf, strlen(szBuf), cBlank, false);
+}
+
+static inline long PDBF_FastParseLong(const char* p, size_t nLen)
+{
+	if (p == NULL || nLen == 0)
+	{
+		return 0L;
+	}
+	size_t i = 0;
+	while (i < nLen)
+	{
+		unsigned char c = (unsigned char)p[i];
+		if (c == ' ' || (c >= '\t' && c <= '\r'))
+		{
+			++i;
+		}
+		else
+		{
+			break;
+		}
+	}
+	if (i >= nLen)
+	{
+		return 0L;
+	}
+	bool bNeg = false;
+	if (p[i] == '-')
+	{
+		bNeg = true;
+		++i;
+	}
+	else if (p[i] == '+')
+	{
+		++i;
+	}
+	unsigned long long acc = 0;
+	while (i < nLen)
+	{
+		unsigned char c = (unsigned char)p[i];
+		if (c < '0' || c > '9')
+		{
+			break;
+		}
+		acc = acc * 10ULL + (unsigned long long)(c - '0');
+		++i;
+	}
+	return bNeg ? (long)(-(long long)acc) : (long)acc;
+}
+
+static inline int PDBF_FastParseInt(const char* p, size_t nLen)
+{
+	return (int)PDBF_FastParseLong(p, nLen);
+}
+
+static inline double PDBF_FastParseDouble(const char* p, size_t nLen)
+{
+	if (p == NULL || nLen == 0)
+	{
+		return 0.0;
+	}
+	size_t i = 0;
+	while (i < nLen)
+	{
+		unsigned char c = (unsigned char)p[i];
+		if (c == ' ' || (c >= '\t' && c <= '\r'))
+		{
+			++i;
+		}
+		else
+		{
+			break;
+		}
+	}
+	if (i >= nLen)
+	{
+		return 0.0;
+	}
+	bool bNeg = false;
+	if (p[i] == '-')
+	{
+		bNeg = true;
+		++i;
+	}
+	else if (p[i] == '+')
+	{
+		++i;
+	}
+	uint64_t mant = 0;
+	int sigDigits = 0;
+	int fracDigits = 0;
+	bool bSawDot = false;
+	bool bSawDigit = false;
+	bool bNeedFallback = false;
+
+	while (i < nLen)
+	{
+		unsigned char c = (unsigned char)p[i];
+		if (c >= '0' && c <= '9')
+		{
+			bSawDigit = true;
+			if (mant != 0 || c != '0')
+			{
+				++sigDigits;
+				if (sigDigits > 18)
+				{
+					bNeedFallback = true;
+					break;
+				}
+			}
+			mant = mant * 10ULL + (uint64_t)(c - '0');
+			if (bSawDot)
+			{
+				++fracDigits;
+				if (fracDigits > 18)
+				{
+					bNeedFallback = true;
+					break;
+				}
+			}
+			++i;
+		}
+		else if (c == '.' && !bSawDot)
+		{
+			bSawDot = true;
+			++i;
+		}
+		else if (c == 'e' || c == 'E')
+		{
+			bNeedFallback = true;
+			break;
+		}
+		else
+		{
+			break;
+		}
+	}
+
+	if (bNeedFallback)
+	{
+		char buf[256];
+		size_t nCopy = nLen < sizeof(buf) - 1 ? nLen : sizeof(buf) - 1;
+		memcpy(buf, p, nCopy);
+		buf[nCopy] = '\0';
+		return strtod(buf, NULL);
+	}
+	if (!bSawDigit)
+	{
+		return 0.0;
+	}
+	static const double kPow10[19] = {
+		1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,
+		1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18
+	};
+	double val = (fracDigits == 0) ? (double)mant : ((double)mant / kPow10[fracDigits]);
+	return bNeg ? -val : val;
+}
+
+// ---------------------------------------------------------------------------
 // CPDbf
 // ---------------------------------------------------------------------------
 class CPDbf : public CIDbf
@@ -794,6 +1308,10 @@ public:
 #endif
 		m_bAutoCharset = true;
 		m_bAutoDate = true;
+		m_tLastDateSec = (time_t)-1;
+		m_cCachedYear = 0;
+		m_cCachedMonth = 0;
+		m_cCachedDay = 0;
 
 		int nY = 0, nM = 0, nD = 0;
 		GetCurDate(nY, nM, nD);
@@ -831,6 +1349,14 @@ public:
 
 	// 获取字段信息
 	std::vector<TDbfField> GetField() { return m_vecField; }
+	inline size_t GetFieldIndex(const std::string& strField) const
+	{
+		return m_oFieldMap.Find(strField, m_vecField);
+	}
+	inline size_t FindField(const char* szName, size_t nLen) const
+	{
+		return m_oFieldMap.Find(szName, nLen, m_vecField);
+	}
 
 	// 打开文件（只读 / 读写），不使用 mmap
 	virtual int Open(const std::string& strFile, bool bReadOnly = true) override
@@ -877,6 +1403,7 @@ public:
 				strerror(nErr) + "), path=" + strRealFile;
 			return DBF_FILE_ERROR;
 		}
+		setvbuf(m_pFile, NULL, _IOFBF, 64 * 1024);
 
 		// 读取文件头信息
 		if (ReadHeader())
@@ -897,9 +1424,9 @@ public:
 		}
 
 		// 用实际文件大小反推备注区偏移：兼容两种布局
-		fseek(m_pFile, 0, SEEK_END);
-		long lFileSize = ftell(m_pFile);
-		fseek(m_pFile, 0, SEEK_SET);
+		PDBF_Fseek64(m_pFile, 0, SEEK_END);
+		int64_t lFileSize = PDBF_Ftell64(m_pFile);
+		PDBF_Fseek64(m_pFile, 0, SEEK_SET);
 		size_t nExpected = (size_t)m_oHeader.nHeaderLen +
 			(size_t)m_oHeader.nRecNum * m_oHeader.nRecLen + 1;
 		if ((size_t)(lFileSize < 0 ? 0 : lFileSize) == nExpected)
@@ -959,9 +1486,9 @@ public:
 		}
 
 		// 模板同样要用实际文件大小反推备注区
-		fseek(m_pFile, 0, SEEK_END);
-		long lFileSize = ftell(m_pFile);
-		fseek(m_pFile, 0, SEEK_SET);
+		PDBF_Fseek64(m_pFile, 0, SEEK_END);
+		int64_t lFileSize = PDBF_Ftell64(m_pFile);
+		PDBF_Fseek64(m_pFile, 0, SEEK_SET);
 		size_t nExpected = (size_t)m_oHeader.nHeaderLen +
 			(size_t)m_oHeader.nRecNum * m_oHeader.nRecLen + 1;
 		m_nRemarkLen = ((size_t)(lFileSize < 0 ? 0 : lFileSize) == nExpected)
@@ -970,7 +1497,7 @@ public:
 		size_t nDataOffset = RecordOffset();
 		size_t nDataSize = (size_t)m_oHeader.nRecNum * m_oHeader.nRecLen;
 		std::vector<char> vecTemplate(nDataSize);
-		fseek(m_pFile, (long)nDataOffset, SEEK_SET);
+		PDBF_Fseek64(m_pFile, (int64_t)nDataOffset, SEEK_SET);
 		size_t nRead = nDataSize ? fread(&vecTemplate[0], 1, nDataSize, m_pFile) : 0;
 		fclose(m_pFile);
 		m_pFile = NULL;
@@ -1025,7 +1552,7 @@ public:
 		size_t nDataSize = m_pWriteBuf->Size() * m_pWriteBuf->RecLen();
 		if (nDataSize)
 		{
-			fseek(pTargetFile, (long)RecordOffset(), SEEK_SET);
+			PDBF_Fseek64(pTargetFile, (int64_t)RecordOffset(), SEEK_SET);
 			size_t nWrite = fwrite(m_pWriteBuf->Data(), 1, nDataSize, pTargetFile);
 			if (nWrite != nDataSize)
 			{
@@ -1036,8 +1563,8 @@ public:
 
 		// 文件结束标志
 		const char cEndFlag = 0X1A;
-		long lEndOffset = (long)(RecordOffset() + nDataSize);
-		fseek(pTargetFile, lEndOffset, SEEK_SET);
+		int64_t lEndOffset = (int64_t)(RecordOffset() + nDataSize);
+		PDBF_Fseek64(pTargetFile, lEndOffset, SEEK_SET);
 		if (fwrite(&cEndFlag, 1, 1, pTargetFile) != sizeof(cEndFlag))
 		{
 			fclose(pTargetFile);
@@ -1073,7 +1600,6 @@ public:
 	virtual int Create(const std::string& strFile, const std::vector<TDbfField>& vecField, unsigned char nVersion)
 	{
 		TDbfHeader oHeader;
-		std::map<std::string, size_t> mapField;
 		std::vector<TDbfField> vecNewField = vecField;
 		oHeader = TDbfHeader();
 		oHeader.cVer = (char)nVersion;
@@ -1097,7 +1623,6 @@ public:
 			// 以计算的偏移值为准
 			vecNewField[i].nPosition = oHeader.nRecLen;
 			oHeader.nRecLen = (unsigned short)(oHeader.nRecLen + vecNewField[i].cLength);
-			mapField.insert(std::pair<std::string, size_t>(std::string(vecNewField[i].szName), i));
 		}
 
 		// 新建文件
@@ -1112,7 +1637,7 @@ public:
 		m_bReadOnly = false;
 		m_oHeader = oHeader;
 		m_vecField = vecNewField;
-		m_mapField = mapField;
+		m_oFieldMap.Build(m_vecField);
 		m_pFile = pFile;
 		m_nCurRec = 0;
 		m_strFilePath = strFile;
@@ -1233,17 +1758,17 @@ public:
 		size_t nCurOffset = RecordOffset() + nRecNo * m_oHeader.nRecLen + oField.nPosition;
 		// [FIX] 原 PDbf.h 用 new char[oField.nPosition]，而 nPosition 是"从 1 开始的
 		//       偏移"，首字段 nPosition==1 却要读 cLength 字节 -> 堆越界。
-		std::vector<char> vecField(oField.cLength ? oField.cLength : 1);
-		if (fseek(m_pFile, (long)nCurOffset, SEEK_SET) != 0)
+		char szField[256];
+		if (PDBF_Fseek64(m_pFile, (int64_t)nCurOffset, SEEK_SET) != 0)
 		{
 			return DBF_ERROR;
 		}
-		size_t nRead = fread(&vecField[0], 1, oField.cLength, m_pFile);
+		size_t nRead = fread(szField, 1, oField.cLength, m_pFile);
 		if (nRead != oField.cLength)
 		{
 			return DBF_ERROR;
 		}
-		strValue.assign(&vecField[0], oField.cLength);
+		strValue.assign(szField, oField.cLength);
 		return DBF_SUCC;
 	}
 
@@ -1256,8 +1781,8 @@ public:
 		}
 		CloseMemoryMap();
 		CRecordBuf oBuf(nAppendNum, m_oHeader.nRecLen);
-		long lCurOffset = (long)(FileSize() - 1);
-		fseek(m_pFile, lCurOffset, SEEK_SET);
+		int64_t lCurOffset = (int64_t)(FileSize() - 1);
+		PDBF_Fseek64(m_pFile, lCurOffset, SEEK_SET);
 		size_t nWrite = fwrite(oBuf.Data(), 1, oBuf.BufSize(), m_pFile);
 		if (nWrite != oBuf.BufSize())
 		{
@@ -1319,14 +1844,14 @@ public:
 		}
 
 		CloseMemoryMap();
-		std::vector<char> vecField(oField.cLength ? oField.cLength : 1, m_cBlank);
-		FillField(&vecField[0], oField.cLength, strValue, (char)oField.cType);
-		long lCurOffset = (long)(RecordOffset() + nRecNo * m_oHeader.nRecLen + oField.nPosition);
-		if (fseek(m_pFile, lCurOffset, SEEK_SET) != 0)
+		char szField[256];
+		FillField(szField, oField.cLength, strValue, (char)oField.cType);
+		int64_t lCurOffset = (int64_t)(RecordOffset() + nRecNo * m_oHeader.nRecLen + oField.nPosition);
+		if (PDBF_Fseek64(m_pFile, lCurOffset, SEEK_SET) != 0)
 		{
 			return DBF_ERROR;
 		}
-		size_t nWrite = fwrite(&vecField[0], 1, oField.cLength, m_pFile);
+		size_t nWrite = fwrite(szField, 1, oField.cLength, m_pFile);
 		if (nWrite != oField.cLength)
 		{
 			return DBF_ERROR;
@@ -1389,7 +1914,7 @@ public:
 
 		TDbfField& oField = m_vecField[nCol];
 		size_t nRecOffset = RecordOffset();
-		std::vector<char> vecField(oField.cLength ? oField.cLength : 1, m_cBlank);
+		char szField[256];
 		for (size_t i = 0; i < items.size(); ++i)
 		{
 			size_t nRecNo = items[i].first;
@@ -1397,14 +1922,13 @@ public:
 			{
 				return DBF_PARA_ERROR;
 			}
-			std::fill(vecField.begin(), vecField.end(), m_cBlank);
-			FillField(&vecField[0], oField.cLength, items[i].second, (char)oField.cType);
-			long lCurOffset = (long)(nRecOffset + nRecNo * m_oHeader.nRecLen + oField.nPosition);
-			if (fseek(m_pFile, lCurOffset, SEEK_SET) != 0)
+			FillField(szField, oField.cLength, items[i].second, (char)oField.cType);
+			int64_t lCurOffset = (int64_t)(nRecOffset + nRecNo * m_oHeader.nRecLen + oField.nPosition);
+			if (PDBF_Fseek64(m_pFile, lCurOffset, SEEK_SET) != 0)
 			{
 				return DBF_ERROR;
 			}
-			if (fwrite(&vecField[0], 1, oField.cLength, m_pFile) != oField.cLength)
+			if (fwrite(szField, 1, oField.cLength, m_pFile) != oField.cLength)
 			{
 				return DBF_ERROR;
 			}
@@ -1595,12 +2119,17 @@ public:
 		{
 			return DBF_FILE_ERROR;
 		}
-		std::string strField;
-		if (ReadField(nCol, strField))
+		if (nCol >= m_vecField.size())
 		{
 			return DBF_ERROR;
 		}
-		fValue = atof(strField.c_str());
+		const char* pRow = GetCurReadRowPtr(bMemMode);
+		if (pRow == NULL)
+		{
+			return DBF_ERROR;
+		}
+		const TDbfField& oField = m_vecField[nCol];
+		fValue = PDBF_FastParseDouble(pRow + oField.nPosition, oField.cLength);
 		return DBF_SUCC;
 	}
 	int ReadInt(size_t nCol, int& nValue) override
@@ -1610,12 +2139,17 @@ public:
 		{
 			return DBF_FILE_ERROR;
 		}
-		std::string strField;
-		if (ReadField(nCol, strField))
+		if (nCol >= m_vecField.size())
 		{
 			return DBF_ERROR;
 		}
-		nValue = atoi(strField.c_str());
+		const char* pRow = GetCurReadRowPtr(bMemMode);
+		if (pRow == NULL)
+		{
+			return DBF_ERROR;
+		}
+		const TDbfField& oField = m_vecField[nCol];
+		nValue = PDBF_FastParseInt(pRow + oField.nPosition, oField.cLength);
 		return DBF_SUCC;
 	}
 	int ReadLong(size_t nCol, long& nValue) override
@@ -1625,12 +2159,17 @@ public:
 		{
 			return DBF_FILE_ERROR;
 		}
-		std::string strField;
-		if (ReadField(nCol, strField))
+		if (nCol >= m_vecField.size())
 		{
 			return DBF_ERROR;
 		}
-		nValue = atol(strField.c_str());
+		const char* pRow = GetCurReadRowPtr(bMemMode);
+		if (pRow == NULL)
+		{
+			return DBF_ERROR;
+		}
+		const TDbfField& oField = m_vecField[nCol];
+		nValue = PDBF_FastParseLong(pRow + oField.nPosition, oField.cLength);
 		return DBF_SUCC;
 	}
 
@@ -1851,8 +2390,7 @@ public:
 
 	int WriteDouble(size_t nCol, double fValue) override
 	{
-		const bool bMemMode = (!IsOpen() && m_pWriteBuf != NULL);
-		if (!IsOpen() && !bMemMode)
+		if (!IsOpen() && m_pWriteBuf == NULL)
 		{
 			return DBF_FILE_ERROR;
 		}
@@ -1860,19 +2398,24 @@ public:
 		{
 			return DBF_PARA_ERROR;
 		}
-		TDbfField& oField = m_vecField[nCol];
-		char szBuf[512] = { 0 };
-		// [FIX] 原 PDbf.h 把动态格式串注释掉、直接 "%f"，字段宽度与精度都对不上。
-		//       统一用 "%*.*f"：宽度=字段长度，精度=字段小数位。
-		PDBF_Format(szBuf, sizeof(szBuf), "%*.*f",
-			(int)oField.cLength, (int)oField.cPrecisionLength, fValue);
-		return WriteString(nCol, szBuf);
+		if (m_bReadOnly || m_pWriteBuf == NULL)
+		{
+			return DBF_PARA_ERROR;
+		}
+		char* pRow = m_pWriteBuf->GetCurRow();
+		if (pRow == NULL)
+		{
+			return DBF_ERROR;
+		}
+		const TDbfField& oField = m_vecField[nCol];
+		PDBF_FastDoubleToField(pRow + oField.nPosition, oField.cLength,
+			(int)oField.cPrecisionLength, fValue, m_cBlank);
+		return DBF_SUCC;
 	}
 
 	int WriteInt(size_t nCol, int nValue) override
 	{
-		const bool bMemMode = (!IsOpen() && m_pWriteBuf != NULL);
-		if (!IsOpen() && !bMemMode)
+		if (!IsOpen() && m_pWriteBuf == NULL)
 		{
 			return DBF_FILE_ERROR;
 		}
@@ -1880,15 +2423,23 @@ public:
 		{
 			return DBF_PARA_ERROR;
 		}
-		char szBuf[64] = { 0 };
-		PDBF_Format(szBuf, sizeof(szBuf), "%d", nValue);
-		return WriteString(nCol, szBuf);
+		if (m_bReadOnly || m_pWriteBuf == NULL)
+		{
+			return DBF_PARA_ERROR;
+		}
+		char* pRow = m_pWriteBuf->GetCurRow();
+		if (pRow == NULL)
+		{
+			return DBF_ERROR;
+		}
+		const TDbfField& oField = m_vecField[nCol];
+		PDBF_FastIntToField(pRow + oField.nPosition, oField.cLength, (long long)nValue, m_cBlank);
+		return DBF_SUCC;
 	}
 
 	int WriteLong(size_t nCol, long long nValue) override
 	{
-		const bool bMemMode = (!IsOpen() && m_pWriteBuf != NULL);
-		if (!IsOpen() && !bMemMode)
+		if (!IsOpen() && m_pWriteBuf == NULL)
 		{
 			return DBF_FILE_ERROR;
 		}
@@ -1896,9 +2447,18 @@ public:
 		{
 			return DBF_PARA_ERROR;
 		}
-		char szBuf[64] = { 0 };
-		PDBF_Format(szBuf, sizeof(szBuf), "%lld", nValue);
-		return WriteString(nCol, szBuf);
+		if (m_bReadOnly || m_pWriteBuf == NULL)
+		{
+			return DBF_PARA_ERROR;
+		}
+		char* pRow = m_pWriteBuf->GetCurRow();
+		if (pRow == NULL)
+		{
+			return DBF_ERROR;
+		}
+		const TDbfField& oField = m_vecField[nCol];
+		PDBF_FastIntToField(pRow + oField.nPosition, oField.cLength, nValue, m_cBlank);
+		return DBF_SUCC;
 	}
 
 protected:
@@ -1928,20 +2488,24 @@ protected:
 	//   输出长度恰好等于字段长度；只有数值本身放不下时才会走到截断。
 	void FillField(char* pField, size_t nFieldLen, const std::string& strValue, char /*cType*/)
 	{
-		if (pField == NULL || nFieldLen == 0)
+		PDBF_FillFieldRaw(pField, nFieldLen, strValue.data(), strValue.size(), m_cBlank, m_bAutoCharset);
+	}
+
+	inline const char* GetCurReadRowPtr(bool bMemMode) const
+	{
+		if (bMemMode)
 		{
-			return;
+			if (m_pWriteBuf == NULL || m_pWriteBuf->IsEmpty())
+			{
+				return NULL;
+			}
+			return m_pWriteBuf->GetCurRow();
 		}
-		memset(pField, m_cBlank, nFieldLen);
-		// [一致性] 先转码再截断：TruncateCharsetSafe 是按 GBK 字符边界设计的，
-		//          若输入还是 UTF-8，会把它当作 GBK 双字节而切错。
-		//          数值为纯 ASCII，转码为空操作，等价于按字节截断。
-		std::string strBytes = m_bAutoCharset ? PDBF_Utf8ToGbk(strValue) : strValue;
-		std::string strSafe = CIDbf::TruncateCharsetSafe(strBytes, nFieldLen);
-		if (!strSafe.empty())
+		if (!m_pReadBuf || m_pReadBuf->IsEmpty())
 		{
-			memcpy(pField, strSafe.data(), strSafe.size());
+			return NULL;
 		}
+		return m_pReadBuf->GetCurRow();
 	}
 
 	// 读取数据原始字段（缓存模式）
@@ -2029,7 +2593,7 @@ private:
 	{
 		if (!IsOpen()) return DBF_FILE_ERROR;
 		char szHeader[sizeof(TDbfHeader)] = { 0 };
-		if (fseek(m_pFile, 0, SEEK_SET) != 0) return DBF_FILE_ERROR;
+		if (PDBF_Fseek64(m_pFile, 0, SEEK_SET) != 0) return DBF_FILE_ERROR;
 		size_t nRead = fread(szHeader, 1, sizeof(szHeader), m_pFile);
 		if (nRead != sizeof(szHeader)) return DBF_FILE_ERROR;
 		memcpy(&m_oHeader, szHeader, sizeof(szHeader));
@@ -2050,7 +2614,7 @@ private:
 		if (nFieldAreaLen <= 0) return DBF_FILE_ERROR;
 
 		std::vector<char> vecArea((size_t)nFieldAreaLen + 1, 0);
-		if (fseek(m_pFile, (long)sizeof(TDbfHeader), SEEK_SET) != 0) return DBF_FILE_ERROR;
+		if (PDBF_Fseek64(m_pFile, (int64_t)sizeof(TDbfHeader), SEEK_SET) != 0) return DBF_FILE_ERROR;
 		size_t nRead = fread(&vecArea[0], 1, (size_t)nFieldAreaLen, m_pFile);
 		if ((int)nRead != nFieldAreaLen) return DBF_FILE_ERROR;
 
@@ -2059,7 +2623,7 @@ private:
 		const char* pEnd = pCur + nFieldAreaLen;
 		int nOffset = 1;
 		m_vecField.clear();
-		m_mapField.clear();
+		m_oFieldMap.Clear();
 		while (pCur + (int)sizeof(TDbfField) <= pEnd)
 		{
 			// 0x0D = 字段描述符区结束
@@ -2082,7 +2646,6 @@ private:
 			}
 
 			m_vecField.push_back(oField);
-			m_mapField.insert(std::pair<std::string, size_t>(std::string(oField.szName), m_vecField.size() - 1));
 		}
 		if (m_vecField.empty())
 		{
@@ -2093,24 +2656,32 @@ private:
 		{
 			return DBF_FILE_ERROR;
 		}
+		m_oFieldMap.Build(m_vecField);
 		return DBF_SUCC;
 	}
 
-	// 获取当前日期
+	// 获取当前日期（按秒缓存，避免高频 WriteCommit 重复调用 localtime_s）
 	void GetCurDate(int& nYear, int& nMon, int& nDay)
 	{
 		time_t t = time(NULL);
-		struct tm tmTime;
-		memset(&tmTime, 0, sizeof(tmTime));
+		if (t != m_tLastDateSec)
+		{
+			struct tm tmTime;
+			memset(&tmTime, 0, sizeof(tmTime));
 #ifdef _WIN32
-		localtime_s(&tmTime, &t);
+			localtime_s(&tmTime, &t);
 #else
-		struct tm* pTm = localtime(&t);
-		if (pTm) tmTime = *pTm;
+			struct tm* pTm = localtime(&t);
+			if (pTm) tmTime = *pTm;
 #endif
-		nYear = (tmTime.tm_year + 1900) % 100;
-		nMon = tmTime.tm_mon + 1;
-		nDay = tmTime.tm_mday;
+			m_tLastDateSec = t;
+			m_cCachedYear = (unsigned char)((tmTime.tm_year + 1900) % 100);
+			m_cCachedMonth = (unsigned char)(tmTime.tm_mon + 1);
+			m_cCachedDay = (unsigned char)tmTime.tm_mday;
+		}
+		nYear = (int)m_cCachedYear;
+		nMon = (int)m_cCachedMonth;
+		nDay = (int)m_cCachedDay;
 	}
 
 	// -----------------------------------------------------------------------
@@ -2121,9 +2692,9 @@ private:
 		if (!IsOpen()) return DBF_FILE_ERROR;
 		CloseMemoryMap();
 
-		if (fseek(m_pFile, 0, SEEK_END) != 0) return DBF_FILE_ERROR;
-		long lSize = ftell(m_pFile);
-		fseek(m_pFile, 0, SEEK_SET);
+		if (PDBF_Fseek64(m_pFile, 0, SEEK_END) != 0) return DBF_FILE_ERROR;
+		int64_t lSize = PDBF_Ftell64(m_pFile);
+		PDBF_Fseek64(m_pFile, 0, SEEK_SET);
 		if (lSize <= 0) return DBF_FILE_ERROR;
 		m_nMMapSize = (size_t)lSize;
 
@@ -2192,6 +2763,7 @@ private:
 			return DBF_FILE_ERROR;
 		}
 		FILE* pFile = *ppFile;
+		setvbuf(pFile, NULL, _IOFBF, 64 * 1024);
 
 		// 写头
 		if (fwrite(&oHeader, 1, sizeof(oHeader), pFile) != sizeof(oHeader))
@@ -2250,7 +2822,7 @@ private:
 					return nmemb;
 				}
 			}
-			if (fseek(m_pFile, (long)nCurOffset, SEEK_SET) != 0)
+			if (PDBF_Fseek64(m_pFile, (int64_t)nCurOffset, SEEK_SET) != 0)
 			{
 				return DBF_ERROR;
 			}
@@ -2275,7 +2847,7 @@ private:
 		if (m_nCurRec <= m_oHeader.nRecNum)
 		{
 			size_t nCurOffset = m_nCurRec * m_oHeader.nRecLen + RecordOffset();
-			if (fseek((FILE*)m_pFile, (long)nCurOffset, SEEK_SET) != 0)
+			if (PDBF_Fseek64((FILE*)m_pFile, (int64_t)nCurOffset, SEEK_SET) != 0)
 			{
 				return DBF_ERROR;
 			}
@@ -2297,7 +2869,7 @@ private:
 		if (m_bReadOnly) return DBF_PARA_ERROR;
 		const char cEndFlag = 0X1A;
 		size_t nOffset = FileSize() - 1;
-		if (fseek(m_pFile, (long)nOffset, SEEK_SET) != 0)
+		if (PDBF_Fseek64(m_pFile, (int64_t)nOffset, SEEK_SET) != 0)
 		{
 			return DBF_ERROR;
 		}
@@ -2311,28 +2883,14 @@ private:
 	// 查找字段位置
 	virtual size_t FindField(const std::string& strField)
 	{
-		std::map<std::string, size_t>::iterator e = m_mapField.find(strField);
-		if (e != m_mapField.end())
-		{
-			return e->second;
-		}
-		// [兼容] 老代码可能用小写字段名查询；字段名在 ReadField 里已统一大写，
-		//        这里做一次忽略大小写的兜底查找。
-		for (e = m_mapField.begin(); e != m_mapField.end(); ++e)
-		{
-			if (PDBF_IEqual(e->first, strField))
-			{
-				return e->second;
-			}
-		}
-		return (size_t)-1;
+		return m_oFieldMap.Find(strField, m_vecField);
 	}
 
 	// 写头数据到文件
 	int WriteHeader()
 	{
 		if (!IsOpen()) return DBF_FILE_ERROR;
-		if (fseek(m_pFile, 0, SEEK_SET) != 0) return DBF_ERROR;
+		if (PDBF_Fseek64(m_pFile, 0, SEEK_SET) != 0) return DBF_ERROR;
 		if (fwrite(&m_oHeader, 1, sizeof(m_oHeader), m_pFile) != sizeof(m_oHeader))
 		{
 			return DBF_ERROR;
@@ -2345,6 +2903,10 @@ private:
 	unsigned char m_cYear;
 	unsigned char m_cMonth;
 	unsigned char m_cDay;
+	time_t        m_tLastDateSec;
+	unsigned char m_cCachedYear;
+	unsigned char m_cCachedMonth;
+	unsigned char m_cCachedDay;
 
 	// 文件对象
 	FILE* m_pFile;
@@ -2358,8 +2920,8 @@ private:
 	TDbfHeader m_oHeader;
 	// 文件字段信息
 	std::vector<TDbfField> m_vecField;
-	// 字段名 -> 索引
-	std::map<std::string, size_t> m_mapField;
+	// 字段名 -> 索引（开放寻址哈希表）
+	CDbfFieldMap m_oFieldMap;
 	// 备注信息长度（记录起始偏移需要额外跨过的字节数）
 	size_t m_nRemarkLen;
 	// 当前行数

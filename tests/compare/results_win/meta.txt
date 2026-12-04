@@ -1,0 +1,4 @@
+rows=50000
+host=MINGW64_NT-10.0-26200 x86_64
+compiler=g++.exe (MinGW-W64 x86_64-ucrt-posix-seh, built by Brecht Sanders, r3) 16.2.0
+date=2026-12-04T05:45:39Z

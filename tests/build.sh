@@ -29,7 +29,7 @@ for f in bench/*.cpp verify/*.cpp; do
     printf '  %-16s' "$name"
     # 用到 std::thread 的加 -pthread
     case "$name" in
-        e2e|mtime) EXTRA="-pthread" ;;
+        e2e|mtime|test_concurrent|concurrent_bench) EXTRA="-pthread" ;;
         *)         EXTRA="" ;;
     esac
     if $CXX $CXXFLAGS $EXTRA -o "build/$name" "$f" 2>"build/$name.err"; then

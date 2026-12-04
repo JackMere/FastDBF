@@ -1,0 +1,11 @@
+# 测试数据基线校验值
+#
+# full = 整个文件的 SHA256
+# body = 跳过文件头前 4 字节（版本号+最后更新日期）后的 SHA256
+#        由于 PDbf.h/pdbf_FZ.h 会写入当天日期，只有 body 可长期复用。
+#
+# 文件  字节数  版本  日期  记录数  头长度  记录长度  full  body
+
+FDBF.dbf                  43610  ver=0x03  date=26-12-04  recs=200   hdr=609  reclen=215  full=401188bc2a9372c79197cca970ec89db4cdd87c6da01a95261007249575ddfb1  body=0b3a900b87b440b8271b1057ef82b8de53ae915cabb152a24eaa1804bcbd19ba
+PDbf.dbf                  43610  ver=0x03  date=26-12-04  recs=200   hdr=609  reclen=215  full=1af3b6d5d1eb7f15b046e74fd2ebaedfca24389e01601a2fa2b8dc3cb34647d8  body=b44eee167145b7946d02dfb4da21d27be27d5ee3d24a948402eb1793a8751161
+pdbf_FZ.dbf               43610  ver=0x03  date=26-12-04  recs=200   hdr=609  reclen=215  full=92ac8f0aa0a6d4dea1e0693ae80e82c4311c1b2d6d2b3be9e13d5d6afe6d59a3  body=22997f0cfc00581ccaf17bb5abfff8b384f7b157d1afcbf79048db106c989a6f

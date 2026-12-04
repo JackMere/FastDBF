@@ -120,3 +120,15 @@ tests/**/mtout/
 tests/**/vout/
 tests/**/fmout/
 tests/**/dout/
+
+### 对比基准产物 ###
+tests/compare/build/
+# 对比产出的原始 DBF 数据（可由 run_all.sh 重新生成，单文件可达数十 MB）
+tests/compare/results_*/data/
+tests/compare/results_*/*.out
+tests/compare/results_*/*.err
+tests/compare/results_*/*.noise
+# 保留：results_*/raw.csv 与 meta.txt（README 引用的原始数据凭据）
+# 保留：对比用的公开样例与语义转储
+!tests/compare/samples/*.dbf
+!tests/compare/samples/*.txt
