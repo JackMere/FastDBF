@@ -95,3 +95,28 @@ $RECYCLE.BIN/
 
 # Windows shortcuts
 *.lnk
+### 测试产物 ###
+tests/build/
+tests/*/build/
+*.dbf
+# 保留样例文件
+!tests/samples/*.dbf
+# 大体积测试数据（可由测试程序重新生成）
+tests/**/out*/
+tests/**/o_*/
+tests/**/t_*/
+tests/**/w_*/
+tests/**/l_*/
+tests/**/h_win/
+tests/**/h_lin/
+tests/**/bout/
+tests/**/mout/
+tests/**/sout/
+tests/**/fout/
+tests/**/mo/
+tests/**/rwo/
+tests/**/eout/
+tests/**/mtout/
+tests/**/vout/
+tests/**/fmout/
+tests/**/dout/
