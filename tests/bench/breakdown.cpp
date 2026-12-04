@@ -79,14 +79,16 @@ int main(int argc, char** argv)
         d.WriteString("NOTE", "");
     }
     double tA = NowMs() - t0;
-    d.WriteCommit(); d.FileCommit(); d.Close();
+    d.WriteCommit(); d.FileCommit();
+    // 注意：这里不能 Close()——B/C 两段要继续用同一个文件句柄，
+    // 关闭后再 PrepareAppend 会返回 DBF_FILE_ERROR。统一在最后关闭。
 
     // ---- B. 按列号写入（跳过 FindField）----
     if (d.PrepareAppend((size_t)N) != CIDbf::DBF_SUCC) { d.Close(); return 1; }
     double t0b = NowMs();
     for (int r = 0; r < N; ++r) DemoWriteRow(d, r, r);
     double tB = NowMs() - t0b;
-    d.WriteCommit(); d.FileCommit(); d.Close();
+    d.WriteCommit(); d.FileCommit();
 
     // ---- C. 仅 WriteGo + 1 个字段（隔离 WriteGo 开销）----
     if (d.PrepareAppend((size_t)N) != CIDbf::DBF_SUCC) { d.Close(); return 1; }
@@ -97,7 +99,8 @@ int main(int argc, char** argv)
         d.WriteString(0, "X");
     }
     double tC = NowMs() - t0c;
-    d.WriteCommit(); d.FileCommit(); d.Close();
+    d.WriteCommit(); d.FileCommit();
+    d.Close();          // 三段共用句柄，此处统一关闭
 
     printf("== hb-append 开销拆解 (N=%d rows, 19 fields) ==\n\n", N);
     printf("%-40s %9.2f ms  %7.2f us/row\n", "A. 按字段名写 (19 次 FindField)", tA, tA * 1000.0 / N);
